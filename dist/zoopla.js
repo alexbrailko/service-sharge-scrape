@@ -26,7 +26,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.clearScrapedDataFile = exports.readScrapedData = exports.saveScrapedData = exports.getLatestScrapedPostDate = exports.checkServiceChargeHistory = exports.saveImage = exports.saveToDb = exports.scrapeListings = exports.scrapeListingsList = exports.scrapeEachPage = exports.preparePages = exports.agreeOnTerms = exports.connectPrisma = exports.resetRunStats = exports.getRunStats = exports.BLOCK_ABORT_MESSAGE = void 0;
+exports.clearScrapedDataFile = exports.readScrapedData = exports.saveScrapedData = exports.getLatestScrapedPostDate = exports.checkServiceChargeHistory = exports.saveImage = exports.saveToDb = exports.scrapeListings = exports.filterAlreadyScraped = exports.scrapeListingsList = exports.scrapeEachPage = exports.preparePages = exports.agreeOnTerms = exports.connectPrisma = exports.resetRunStats = exports.getRunStats = exports.BLOCK_ABORT_MESSAGE = void 0;
 const cheerio = __importStar(require("cheerio"));
 const moment_1 = __importDefault(require("moment"));
 const client_1 = require("@prisma/client");
@@ -37,15 +37,79 @@ const api_1 = require("./api");
 const findData_1 = require("./findData");
 const renderMapSnapshot_1 = require("./renderMapSnapshot");
 const hardenPage_1 = require("./hardenPage");
+// Before the tunables below: they read process.env, and .env has to be in it
+// whether they were set there or in the PM2 environment.
+require('dotenv').config();
 const ROTATE_BROWSER_EVERY_N_BANDS = 10;
+// Positive integer from env, or `fallback` when unset/invalid.
+const envInt = (name, fallback) => {
+    const n = parseInt(process.env[name] || '', 10);
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+};
+const MAIN_BROWSER_RSS_LIMIT_KB = 2 * 1024 * 1024; // 2 GB
+const SNAPSHOT_BROWSER_RSS_LIMIT_KB = 768 * 1024; // 768 MB
 const MAX_CONSECUTIVE_BLOCKS = 5;
 const MAX_CONSECUTIVE_EMPTY_BANDS = 6;
-const BLOCK_BACKOFF_BASE_MS = 60000;
+const RESCRAPE_AFTER_DAYS = parseInt(process.env.RESCRAPE_AFTER_DAYS || '85', 10);
+// Back off in minutes, not seconds: when Cloudflare starts refusing to clear
+// challenges it kept refusing through the old 1/2/4/8min ladder (15min in
+// total), and every rotation is one more request at a throttled IP.
+const BLOCK_BACKOFF_BASE_MS = envInt('BLOCK_BACKOFF_BASE_MS', 5 * 60000);
 const BLOCK_BACKOFF_MAX_MS = 15 * 60000;
-const CHALLENGE_CLEAR_TIMEOUT_MS = 45000;
+// Zoopla answers every search request from the server with a Cloudflare managed
+// challenge (HTTP 403). Measured from the server: ~9s to clear on a cold
+// session, ~22s a few pages into a run, and >45s under full-run volume — which
+// is what tripped the old 45s budget five bands in a row and aborted the run.
+const CHALLENGE_CLEAR_TIMEOUT_MS = envInt('CHALLENGE_CLEAR_TIMEOUT_MS', 120000);
 const CHALLENGE_POLL_MS = 2000;
-const CHALLENGE_RETRY_SELECTOR_MS = 15000;
+// How long a page that is NOT a challenge may stay without the listings
+// container before it counts as empty/failed (results are fetched after the
+// document loads, so they legitimately arrive a little later).
+const LISTINGS_SELECTOR = "div[data-testid='regular-listings']";
+const LISTINGS_WAIT_MS = envInt('LISTINGS_WAIT_MS', 15000);
 exports.BLOCK_ABORT_MESSAGE = 'consecutive Cloudflare challenges';
+// Sum the resident memory of a browser process and all its descendants.
+// Reads /proc directly, so this is Linux-only (the server); returns 0 on
+// any other platform or on error, which just skips the RSS-cap rotation.
+const getBrowserTreeRssKb = async (browser) => {
+    const rootPid = browser?.process?.()?.pid;
+    if (!rootPid)
+        return 0;
+    try {
+        const pids = fs_1.default.readdirSync('/proc').filter((p) => /^\d+$/.test(p));
+        const ppid = new Map();
+        const rssKb = new Map();
+        for (const pid of pids) {
+            try {
+                const stat = fs_1.default.readFileSync(`/proc/${pid}/stat`, 'utf8');
+                const rest = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+                ppid.set(Number(pid), Number(rest[1]));
+                rssKb.set(Number(pid), Number(rest[21]) * 4);
+            }
+            catch {
+                // process vanished mid-scan; ignore
+            }
+        }
+        const descendants = new Set([rootPid]);
+        let grew = true;
+        while (grew) {
+            grew = false;
+            for (const [pid, parent] of ppid) {
+                if (descendants.has(parent) && !descendants.has(pid)) {
+                    descendants.add(pid);
+                    grew = true;
+                }
+            }
+        }
+        let total = 0;
+        for (const pid of descendants)
+            total += rssKb.get(pid) || 0;
+        return total;
+    }
+    catch {
+        return 0;
+    }
+};
 const isChallengePage = async (page) => {
     try {
         const title = ((await page.title()) || '').toLowerCase();
@@ -58,15 +122,6 @@ const isChallengePage = async (page) => {
     catch {
         return false;
     }
-};
-const waitForChallengeToClear = async (page) => {
-    const deadline = Date.now() + CHALLENGE_CLEAR_TIMEOUT_MS;
-    while (Date.now() < deadline) {
-        await (0, helpers_1.delay)(CHALLENGE_POLL_MS);
-        if (!(await isChallengePage(page)))
-            return true;
-    }
-    return false;
 };
 let runStats = {
     bandsScanned: 0,
@@ -90,7 +145,6 @@ const resetRunStats = () => {
 };
 exports.resetRunStats = resetRunStats;
 var URL = require('url').URL;
-require('dotenv').config();
 // const puppeteer = addExtra(rebrowserPuppeteer as any);
 // puppeteer.use(StealthPlugin());
 // puppeteer.use(Adblocker({ blockTrackers: true }));
@@ -172,10 +226,28 @@ const preparePages = async (firstUrl, prisma, page, browser, reconnect) => {
         if (!currentBrowser.connected) {
             throw new Error('Browser disconnected — aborting preparePages so cron can restart with fresh browser');
         }
-        if (reconnect &&
-            index > 0 &&
-            index % ROTATE_BROWSER_EVERY_N_BANDS === 0) {
-            await rotateBrowser(`after ${index} bands`);
+        if (reconnect && index > 0) {
+            if (index % ROTATE_BROWSER_EVERY_N_BANDS === 0) {
+                await rotateBrowser(`after ${index} bands`);
+            }
+            else {
+                const mainRssKb = await getBrowserTreeRssKb(currentBrowser);
+                if (mainRssKb > MAIN_BROWSER_RSS_LIMIT_KB) {
+                    await rotateBrowser(`main browser RSS ${(mainRssKb / 1024 / 1024).toFixed(1)} GB exceeds cap`);
+                }
+                else {
+                    const snapshotBrowser = (0, renderMapSnapshot_1.getSharedSnapshotBrowser)();
+                    const snapshotRssKb = snapshotBrowser
+                        ? await getBrowserTreeRssKb(snapshotBrowser)
+                        : 0;
+                    if (snapshotRssKb > SNAPSHOT_BROWSER_RSS_LIMIT_KB) {
+                        console.log(`Closing snapshot browser: RSS ${(snapshotRssKb /
+                            1024 /
+                            1024).toFixed(1)} GB exceeds cap (relaunches on demand)`);
+                        await (0, renderMapSnapshot_1.closeSharedSnapshotBrowser)();
+                    }
+                }
+            }
         }
         const url = new URL(newUrl);
         const search_params = url.searchParams;
@@ -233,88 +305,114 @@ const preparePages = async (firstUrl, prisma, page, browser, reconnect) => {
     (0, exports.clearScrapedDataFile)();
 };
 exports.preparePages = preparePages;
+// Resolve the listings container, waiting out a Cloudflare challenge if one is
+// in the way. A search page goes 403 -> challenge (~10-25s) -> normal title,
+// no listings (~1s, results still loading) -> listings, so "a normal page
+// without listings" only counts as 'missing' once it has *stayed* that way;
+// judged at a single instant it is usually just the gap before the results.
+const waitForListings = async (page, band) => {
+    let challengeSince = null;
+    let challengeLogged = false;
+    let plainSince = null;
+    for (;;) {
+        if (await page.$(LISTINGS_SELECTOR).catch(() => null))
+            return 'rendered';
+        const title = ((await page.title().catch(() => '')) || '').toLowerCase();
+        const now = Date.now();
+        // One page past the last one is a 404, not a slow page.
+        if (/can.t be found/.test(title))
+            return 'missing';
+        if (await isChallengePage(page)) {
+            if (!challengeLogged) {
+                console.log(`Cloudflare challenge on band ${band} — waiting up to ${CHALLENGE_CLEAR_TIMEOUT_MS / 1000}s for it to clear`);
+                challengeLogged = true;
+            }
+            challengeSince ??= now;
+            plainSince = null;
+            if (now - challengeSince >= CHALLENGE_CLEAR_TIMEOUT_MS)
+                return 'blocked';
+        }
+        else {
+            if (challengeSince !== null) {
+                console.log(`Challenge cleared for band ${band} — continuing`);
+                challengeSince = null;
+            }
+            plainSince ??= now;
+            if (now - plainSince >= LISTINGS_WAIT_MS)
+                return 'missing';
+        }
+        await (0, helpers_1.delay)(CHALLENGE_POLL_MS);
+    }
+};
 const scrapeEachPage = async (url, prisma, page, browser) => {
     let blocked = false;
     let rendered = false;
-    try {
-        // Set a longer timeout for navigation
-        await page.setDefaultNavigationTimeout(60000);
-        await page.goto(url, {
-            waitUntil: 'domcontentloaded',
-            timeout: 60000,
-        });
-    }
-    catch (e) {
-        console.log('Error going to url', e);
-        await (0, helpers_1.delay)(15000); // Wait before giving up
-        try {
-            await page.reload({ waitUntil: 'domcontentloaded' });
-        }
-        catch (reloadError) {
-            throw new Error('Failed to load url after retry');
-        }
-    }
-    const html = await page.content();
-    const $ = cheerio.load(html);
     const numberOfPages = 40;
     let mainUrl = url;
+    // URL `page` is already showing. Every search request is individually
+    // challenged by Cloudflare, so navigating to a URL that is already loaded
+    // just buys a second challenge (and a second wait) for nothing.
+    let loadedUrl = null;
     let listingsData = [];
     for (var i = 0; i < numberOfPages; i++) {
         console.log('url', mainUrl);
-        await page.goto(mainUrl, {
-            waitUntil: ['domcontentloaded'],
-        });
-        await (0, helpers_1.delay)();
-        await (0, helpers_1.delay)();
-        try {
-            await page.waitForSelector("div[data-testid='regular-listings']", {
-                timeout: 7000,
-            });
-            rendered = true;
-        }
-        catch (e) {
-            // The listings container didn't render in 7s. Usually one of:
-            //   - the price band is genuinely empty (no results) -> expected, skip it;
-            //   - the page was blocked (Cloudflare challenge) or failed to load -> flag it.
-            const sp = new URL(mainUrl).searchParams;
-            const band = `${sp.get('price_min')}-${sp.get('price_max')}`;
-            if (await isChallengePage(page)) {
-                console.log(`Cloudflare challenge on band ${band} — waiting up to ${CHALLENGE_CLEAR_TIMEOUT_MS / 1000}s for it to clear`);
-                if (await waitForChallengeToClear(page)) {
-                    try {
-                        await page.waitForSelector("div[data-testid='regular-listings']", {
-                            timeout: CHALLENGE_RETRY_SELECTOR_MS,
-                        });
-                        rendered = true;
-                        console.log(`Challenge cleared for band ${band} — continuing`);
-                    }
-                    catch {
-                        blocked = true;
-                    }
+        const sp = new URL(mainUrl).searchParams;
+        const band = `${sp.get('price_min')}-${sp.get('price_max')}`;
+        if (loadedUrl !== mainUrl) {
+            // Set a longer timeout for navigation
+            await page.setDefaultNavigationTimeout(60000);
+            try {
+                await page.goto(mainUrl, {
+                    waitUntil: 'domcontentloaded',
+                    timeout: 60000,
+                });
+            }
+            catch (e) {
+                console.log('Error going to url', e);
+                await (0, helpers_1.delay)(15000); // Wait before giving up
+                try {
+                    await page.reload({ waitUntil: 'domcontentloaded' });
                 }
-                else {
-                    blocked = true;
-                }
-                if (blocked) {
-                    console.log(`regular-listings not found for band ${band} — BLOCKED (challenge did not clear in ${CHALLENGE_CLEAR_TIMEOUT_MS / 1000}s); moving on.`);
-                    break;
+                catch (reloadError) {
+                    throw new Error('Failed to load url after retry');
                 }
             }
-            else {
-                let title = '';
-                let reason = 'no results / not loaded';
-                try {
-                    title = (await page.title().catch(() => '')) || '';
-                    const lc = (await page.content()).toLowerCase();
-                    if (/no\s*results|couldn.?t find|found 0|0 results/.test(lc)) {
-                        reason = 'empty band (0 results)';
-                    }
-                }
-                catch { }
-                console.log(`regular-listings not found for band ${band} [title="${title}"] — ${reason}; moving on.`);
+            loadedUrl = mainUrl;
+        }
+        await (0, helpers_1.delay)();
+        await (0, helpers_1.delay)();
+        let state = await waitForListings(page, band);
+        let title = (await page.title().catch(() => '')) || '';
+        if (state === 'missing') {
+            if (/can.t be found/i.test(title)) {
+                console.log(`End of band ${band} (no page ${sp.get('pn')})`);
                 break;
             }
+            // No container, no challenge, not a 404: the document loaded but the
+            // results request behind it didn't come through. Reload once before
+            // trusting it — a page dropped here is a page of listings that is
+            // silently never scraped (and the rest of the band with it).
+            console.log(`regular-listings not found for band ${band} [title="${title}"] — reloading once`);
+            try {
+                await page.reload({ waitUntil: 'domcontentloaded' });
+                await (0, helpers_1.delay)();
+                state = await waitForListings(page, band);
+            }
+            catch {
+                state = 'missing';
+            }
         }
+        if (state === 'blocked') {
+            blocked = true;
+            console.log(`regular-listings not found for band ${band} — BLOCKED (challenge did not clear in ${CHALLENGE_CLEAR_TIMEOUT_MS / 1000}s); moving on.`);
+            break;
+        }
+        if (state === 'missing') {
+            title = (await page.title().catch(() => '')) || '';
+            console.log(`regular-listings not found for band ${band} [title="${title}"] — no results / not loaded; moving on.`);
+            break;
+        }
+        rendered = true;
         const url = new URL(mainUrl);
         // get access to URLSearchParams object
         const search_params = url.searchParams;
@@ -330,13 +428,16 @@ const scrapeEachPage = async (url, prisma, page, browser) => {
         if (!listingsList.length) {
             break;
         }
+        const toScrape = await (0, exports.filterAlreadyScraped)(listingsList, prisma);
         let listings = [];
-        try {
-            listings = await (0, exports.scrapeListings)(listingsList, browser);
-        }
-        catch (e) {
-            console.log('scrapeListings batch failed, continuing pagination:', e);
-            listings = [];
+        if (toScrape.length) {
+            try {
+                listings = await (0, exports.scrapeListings)(toScrape, browser);
+            }
+            catch (e) {
+                console.log('scrapeListings batch failed, continuing pagination:', e);
+                listings = [];
+            }
         }
         listingsData.push.apply(listingsData, listings);
         // remove duplicates from listings
@@ -356,25 +457,33 @@ const scrapeEachPage = async (url, prisma, page, browser) => {
             break;
         }
         // go to new page
+        // Last page? The pagination on the page we're already on says so (its
+        // "Next" link is disabled) — navigating past the end just buys a 404 and,
+        // with it, another challenge.
+        const lastPageReached = await page
+            .evaluate(() => {
+            const nav = document.querySelector('nav[aria-label="pagination"]');
+            if (!nav)
+                return false;
+            const next = Array.from(nav.querySelectorAll('a')).find((el) => el.textContent?.includes('Next'));
+            return next?.getAttribute('aria-disabled') === 'true';
+        })
+            .catch(() => false);
+        if (lastPageReached) {
+            console.log('LAST PAGE');
+            break;
+        }
         try {
             await Promise.all([
                 page.waitForNavigation(),
                 page.goto(mainUrl, {
                     waitUntil: ['domcontentloaded'],
                 }),
-                //page.waitForSelector("div[data-testid^='regular-listings']", { timeout: 3000 }),
             ]);
-            const nextLink = await page.evaluateHandle(() => {
-                const nav = document.querySelector('nav[aria-label="pagination"]');
-                if (!nav)
-                    return null;
-                return Array.from(nav.querySelectorAll('a')).find((el) => el.textContent?.includes('Next'));
-            });
-            const isLastPage = await nextLink.evaluate((el) => el?.getAttribute('aria-disabled') === 'true');
-            if (isLastPage) {
-                console.log('LAST PAGE');
-                break;
-            }
+            // The next page is now showing; the next iteration must not re-navigate.
+            // (No "is this the last page?" check here: deciding that on arrival used
+            // to break out before the last page of a band was ever scraped.)
+            loadedUrl = mainUrl;
         }
         catch (e) {
             console.log('Error in scrapeEachPage, wait for regular-listings selector');
@@ -439,7 +548,7 @@ const scrapeListingsList = async (page) => {
         //  moment(datePosted) > moment(latestPostDate)
         // ) {
         return {
-            url: BASE_URL + url,
+            url: (0, helpers_1.normalizeListingUrl)(BASE_URL + url),
             datePosted,
             listingPrice,
         };
@@ -461,6 +570,39 @@ const scrapeListingsList = async (page) => {
     }
 };
 exports.scrapeListingsList = scrapeListingsList;
+const filterAlreadyScraped = async (listings, prisma) => {
+    const byUrl = new Map();
+    for (const listing of listings) {
+        if (listing && listing.url && !byUrl.has(listing.url)) {
+            byUrl.set(listing.url, listing);
+        }
+    }
+    const unique = Array.from(byUrl.values());
+    const inBatchDupes = listings.length - unique.length;
+    if (isDev || !prisma || !unique.length) {
+        if (inBatchDupes) {
+            console.log(`dropped ${inBatchDupes} in-batch duplicate urls`);
+        }
+        return unique;
+    }
+    const cutoff = new Date(Date.now() - RESCRAPE_AFTER_DAYS * 86400000);
+    const existing = await prisma.listing.findMany({
+        where: {
+            OR: unique.map((l) => ({ url: { startsWith: l.url } })),
+            scrapedAt: { gte: cutoff },
+        },
+        select: { url: true },
+    });
+    const seen = new Set(existing.map((e) => (0, helpers_1.normalizeListingUrl)(e.url)));
+    const fresh = unique.filter((l) => !seen.has(l.url));
+    const alreadyHave = unique.length - fresh.length;
+    if (inBatchDupes || alreadyHave) {
+        console.log(`skipping ${alreadyHave} already scraped within ${RESCRAPE_AFTER_DAYS}d` +
+            `${inBatchDupes ? ` + ${inBatchDupes} in-batch dupes` : ''}; ${fresh.length} left to scrape`);
+    }
+    return fresh;
+};
+exports.filterAlreadyScraped = filterAlreadyScraped;
 const scrapeListings = async (listings, browser) => {
     if (!listings.length)
         return [];
@@ -601,6 +743,13 @@ const scrapeListings = async (listings, browser) => {
 };
 exports.scrapeListings = scrapeListings;
 const saveToDb = async (listings = [], prisma) => {
+    if (isDev || !prisma) {
+        console.log(`[dev] would save ${listings.length} listings:`);
+        listings.forEach((l, i) => {
+            console.log(`  ${i + 1}. £${l.listingPrice} | serviceCharge £${l.serviceCharge} | groundRent ${l.groundRent ?? '—'} | ${l.postCode || 'no postcode'} | ${l.beds} bed | ${l.url}`);
+        });
+        return;
+    }
     for (var i = 0; i < listings.length; i++) {
         try {
             const savedListing = await prisma.listing.create({
@@ -613,6 +762,10 @@ const saveToDb = async (listings = [], prisma) => {
             await (0, exports.saveImage)(savedListing.id, savedListing.coordinates, process.env.IMAGES_PATH);
         }
         catch (e) {
+            if (e?.code === 'P2002') {
+                console.log(`duplicate blocked by unique index: ${listings[i].url}`);
+                continue;
+            }
             console.log('Error saving to db', e);
             continue;
         }
@@ -636,37 +789,38 @@ exports.saveImage = saveImage;
  * Checks the service charge history for a list of listingsthat have the same address and beds but a different service charge. If service charge is less or more 5% from the last service charge, this listing will be added to database, otherwise it will be ignored.
  */
 const checkServiceChargeHistory = async (listings, prisma) => {
-    let filteredListings = listings;
+    if (isDev || !prisma)
+        return listings;
+    const kept = [];
     for (const listing of listings) {
-        const latestListings = await prisma.listing.findMany({
-            where: {
-                addressFull: {
-                    equals: listing.addressFull,
-                },
-                beds: {
-                    equals: listing.beds,
-                },
-            },
-            orderBy: {
-                datePosted: 'desc',
-            },
+        const [latestListing] = await prisma.listing.findMany({
+            where: { url: { startsWith: listing.url } },
+            orderBy: { scrapedAt: 'desc' },
             take: 1,
         });
-        const latestListing = latestListings.length ? latestListings[0] : null;
         if (!latestListing) {
+            kept.push(listing);
             continue;
         }
-        const noScPriceDiff = !(0, helpers_1.numberDifferencePercentage)(listing.serviceCharge, latestListing.serviceCharge, 5);
-        const isLessThanThreeMonthApart = !(0, helpers_1.isNMonthsApart)(listing.datePosted, latestListing.datePosted, 3);
-        if ((latestListing && noScPriceDiff) || isLessThanThreeMonthApart) {
-            // remove irrelevant listing
-            filteredListings = filteredListings.filter((l) => l.addressFull !== latestListing.addressFull);
+        const chargeChanged = (0, helpers_1.numberDifferencePercentage)(listing.serviceCharge, latestListing.serviceCharge, 5);
+        const enoughTimePassed = (0, helpers_1.isNMonthsApart)(listing.datePosted, latestListing.datePosted, 3);
+        if (chargeChanged && enoughTimePassed) {
+            kept.push(listing);
+        }
+        else {
+            console.log(`skipped existing listing (chargeChanged=${chargeChanged}, enoughTimePassed=${enoughTimePassed}): ${listing.url}`);
         }
     }
-    return filteredListings;
+    return kept;
 };
 exports.checkServiceChargeHistory = checkServiceChargeHistory;
 const getLatestScrapedPostDate = async (prisma, priceMin, priceMax) => {
+    if (isDev || !prisma) {
+        if (!latestPostDate) {
+            latestPostDate = (0, moment_1.default)().subtract(9999, 'd').toDate();
+        }
+        return;
+    }
     if (!latestPostDate) {
         const latestPost = await prisma.listing.findMany({
             where: {

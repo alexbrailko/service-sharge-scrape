@@ -30,7 +30,17 @@ import {
 } from './renderMapSnapshot';
 import { hardenPage } from './hardenPage';
 
+// Before the tunables below: they read process.env, and .env has to be in it
+// whether they were set there or in the PM2 environment.
+require('dotenv').config();
+
 const ROTATE_BROWSER_EVERY_N_BANDS = 10;
+
+// Positive integer from env, or `fallback` when unset/invalid.
+const envInt = (name: string, fallback: number): number => {
+  const n = parseInt(process.env[name] || '', 10);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+};
 
 const MAIN_BROWSER_RSS_LIMIT_KB = 2 * 1024 * 1024; // 2 GB
 const SNAPSHOT_BROWSER_RSS_LIMIT_KB = 768 * 1024; // 768 MB
@@ -40,12 +50,23 @@ const RESCRAPE_AFTER_DAYS = parseInt(
   process.env.RESCRAPE_AFTER_DAYS || '85',
   10
 );
-const BLOCK_BACKOFF_BASE_MS = 60000;
+// Back off in minutes, not seconds: when Cloudflare starts refusing to clear
+// challenges it kept refusing through the old 1/2/4/8min ladder (15min in
+// total), and every rotation is one more request at a throttled IP.
+const BLOCK_BACKOFF_BASE_MS = envInt('BLOCK_BACKOFF_BASE_MS', 5 * 60000);
 const BLOCK_BACKOFF_MAX_MS = 15 * 60000;
 
-const CHALLENGE_CLEAR_TIMEOUT_MS = 45000;
+// Zoopla answers every search request from the server with a Cloudflare managed
+// challenge (HTTP 403). Measured from the server: ~9s to clear on a cold
+// session, ~22s a few pages into a run, and >45s under full-run volume — which
+// is what tripped the old 45s budget five bands in a row and aborted the run.
+const CHALLENGE_CLEAR_TIMEOUT_MS = envInt('CHALLENGE_CLEAR_TIMEOUT_MS', 120000);
 const CHALLENGE_POLL_MS = 2000;
-const CHALLENGE_RETRY_SELECTOR_MS = 15000;
+// How long a page that is NOT a challenge may stay without the listings
+// container before it counts as empty/failed (results are fetched after the
+// document loads, so they legitimately arrive a little later).
+const LISTINGS_SELECTOR = "div[data-testid='regular-listings']";
+const LISTINGS_WAIT_MS = envInt('LISTINGS_WAIT_MS', 15000);
 
 export const BLOCK_ABORT_MESSAGE = 'consecutive Cloudflare challenges';
 
@@ -106,15 +127,6 @@ const isChallengePage = async (page: any): Promise<boolean> => {
   }
 };
 
-const waitForChallengeToClear = async (page: any): Promise<boolean> => {
-  const deadline = Date.now() + CHALLENGE_CLEAR_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    await delay(CHALLENGE_POLL_MS);
-    if (!(await isChallengePage(page))) return true;
-  }
-  return false;
-};
-
 export type RunStats = {
   bandsScanned: number;
   bandsBlocked: number;
@@ -147,7 +159,6 @@ export const resetRunStats = (): void => {
 };
 
 var URL = require('url').URL;
-require('dotenv').config();
 // const puppeteer = addExtra(rebrowserPuppeteer as any);
 // puppeteer.use(StealthPlugin());
 // puppeteer.use(Adblocker({ blockTrackers: true }));
@@ -369,6 +380,54 @@ export const preparePages = async (
 
 export type BandOutcome = { blocked: boolean; rendered: boolean };
 
+type ListingsState = 'rendered' | 'blocked' | 'missing';
+
+// Resolve the listings container, waiting out a Cloudflare challenge if one is
+// in the way. A search page goes 403 -> challenge (~10-25s) -> normal title,
+// no listings (~1s, results still loading) -> listings, so "a normal page
+// without listings" only counts as 'missing' once it has *stayed* that way;
+// judged at a single instant it is usually just the gap before the results.
+const waitForListings = async (
+  page: Page,
+  band: string
+): Promise<ListingsState> => {
+  let challengeSince: number | null = null;
+  let challengeLogged = false;
+  let plainSince: number | null = null;
+
+  for (;;) {
+    if (await page.$(LISTINGS_SELECTOR).catch(() => null)) return 'rendered';
+
+    const title = ((await page.title().catch(() => '')) || '').toLowerCase();
+    const now = Date.now();
+    // One page past the last one is a 404, not a slow page.
+    if (/can.t be found/.test(title)) return 'missing';
+
+    if (await isChallengePage(page)) {
+      if (!challengeLogged) {
+        console.log(
+          `Cloudflare challenge on band ${band} — waiting up to ${
+            CHALLENGE_CLEAR_TIMEOUT_MS / 1000
+          }s for it to clear`
+        );
+        challengeLogged = true;
+      }
+      challengeSince ??= now;
+      plainSince = null;
+      if (now - challengeSince >= CHALLENGE_CLEAR_TIMEOUT_MS) return 'blocked';
+    } else {
+      if (challengeSince !== null) {
+        console.log(`Challenge cleared for band ${band} — continuing`);
+        challengeSince = null;
+      }
+      plainSince ??= now;
+      if (now - plainSince >= LISTINGS_WAIT_MS) return 'missing';
+    }
+
+    await delay(CHALLENGE_POLL_MS);
+  }
+};
+
 export const scrapeEachPage = async (
   url: string,
   prisma: PrismaClient | null,
@@ -378,99 +437,88 @@ export const scrapeEachPage = async (
   let blocked = false;
   let rendered = false;
 
-  try {
-    // Set a longer timeout for navigation
-    await page.setDefaultNavigationTimeout(60000);
-
-    await page.goto(url, {
-      waitUntil: 'domcontentloaded',
-      timeout: 60000,
-    });
-  } catch (e) {
-    console.log('Error going to url', e);
-    await delay(15000); // Wait before giving up
-    try {
-      await page.reload({ waitUntil: 'domcontentloaded' });
-    } catch (reloadError) {
-      throw new Error('Failed to load url after retry');
-    }
-  }
-
-  const html = await page.content();
-  const $ = cheerio.load(html);
-
   const numberOfPages = 40;
 
   let mainUrl = url;
+  // URL `page` is already showing. Every search request is individually
+  // challenged by Cloudflare, so navigating to a URL that is already loaded
+  // just buys a second challenge (and a second wait) for nothing.
+  let loadedUrl: string | null = null;
   let listingsData: ListingNoId[] = [];
 
   for (var i = 0; i < numberOfPages; i++) {
     console.log('url', mainUrl);
 
-    await page.goto(mainUrl, {
-      waitUntil: ['domcontentloaded'],
-    });
+    const sp = new URL(mainUrl).searchParams;
+    const band = `${sp.get('price_min')}-${sp.get('price_max')}`;
 
-    await delay();
-    await delay();
-
-    try {
-      await page.waitForSelector("div[data-testid='regular-listings']", {
-        timeout: 7000,
-      });
-      rendered = true;
-    } catch (e) {
-      // The listings container didn't render in 7s. Usually one of:
-      //   - the price band is genuinely empty (no results) -> expected, skip it;
-      //   - the page was blocked (Cloudflare challenge) or failed to load -> flag it.
-      const sp = new URL(mainUrl).searchParams;
-      const band = `${sp.get('price_min')}-${sp.get('price_max')}`;
-
-      if (await isChallengePage(page)) {
-        console.log(
-          `Cloudflare challenge on band ${band} — waiting up to ${
-            CHALLENGE_CLEAR_TIMEOUT_MS / 1000
-          }s for it to clear`
-        );
-
-        if (await waitForChallengeToClear(page)) {
-          try {
-            await page.waitForSelector("div[data-testid='regular-listings']", {
-              timeout: CHALLENGE_RETRY_SELECTOR_MS,
-            });
-            rendered = true;
-            console.log(`Challenge cleared for band ${band} — continuing`);
-          } catch {
-            blocked = true;
-          }
-        } else {
-          blocked = true;
-        }
-
-        if (blocked) {
-          console.log(
-            `regular-listings not found for band ${band} — BLOCKED (challenge did not clear in ${
-              CHALLENGE_CLEAR_TIMEOUT_MS / 1000
-            }s); moving on.`
-          );
-          break;
-        }
-      } else {
-        let title = '';
-        let reason = 'no results / not loaded';
+    if (loadedUrl !== mainUrl) {
+      // Set a longer timeout for navigation
+      await page.setDefaultNavigationTimeout(60000);
+      try {
+        await page.goto(mainUrl, {
+          waitUntil: 'domcontentloaded',
+          timeout: 60000,
+        });
+      } catch (e) {
+        console.log('Error going to url', e);
+        await delay(15000); // Wait before giving up
         try {
-          title = (await page.title().catch(() => '')) || '';
-          const lc = (await page.content()).toLowerCase();
-          if (/no\s*results|couldn.?t find|found 0|0 results/.test(lc)) {
-            reason = 'empty band (0 results)';
-          }
-        } catch {}
-        console.log(
-          `regular-listings not found for band ${band} [title="${title}"] — ${reason}; moving on.`
-        );
+          await page.reload({ waitUntil: 'domcontentloaded' });
+        } catch (reloadError) {
+          throw new Error('Failed to load url after retry');
+        }
+      }
+      loadedUrl = mainUrl;
+    }
+
+    await delay();
+    await delay();
+
+    let state = await waitForListings(page, band);
+    let title = (await page.title().catch(() => '')) || '';
+
+    if (state === 'missing') {
+      if (/can.t be found/i.test(title)) {
+        console.log(`End of band ${band} (no page ${sp.get('pn')})`);
         break;
       }
+
+      // No container, no challenge, not a 404: the document loaded but the
+      // results request behind it didn't come through. Reload once before
+      // trusting it — a page dropped here is a page of listings that is
+      // silently never scraped (and the rest of the band with it).
+      console.log(
+        `regular-listings not found for band ${band} [title="${title}"] — reloading once`
+      );
+      try {
+        await page.reload({ waitUntil: 'domcontentloaded' });
+        await delay();
+        state = await waitForListings(page, band);
+      } catch {
+        state = 'missing';
+      }
     }
+
+    if (state === 'blocked') {
+      blocked = true;
+      console.log(
+        `regular-listings not found for band ${band} — BLOCKED (challenge did not clear in ${
+          CHALLENGE_CLEAR_TIMEOUT_MS / 1000
+        }s); moving on.`
+      );
+      break;
+    }
+
+    if (state === 'missing') {
+      title = (await page.title().catch(() => '')) || '';
+      console.log(
+        `regular-listings not found for band ${band} [title="${title}"] — no results / not loaded; moving on.`
+      );
+      break;
+    }
+
+    rendered = true;
 
     const url = new URL(mainUrl);
     // get access to URLSearchParams object
@@ -530,31 +578,35 @@ export const scrapeEachPage = async (
 
     // go to new page
 
+    // Last page? The pagination on the page we're already on says so (its
+    // "Next" link is disabled) — navigating past the end just buys a 404 and,
+    // with it, another challenge.
+    const lastPageReached = await page
+      .evaluate(() => {
+        const nav = document.querySelector('nav[aria-label="pagination"]');
+        if (!nav) return false;
+        const next = Array.from(nav.querySelectorAll('a')).find((el) =>
+          el.textContent?.includes('Next')
+        );
+        return next?.getAttribute('aria-disabled') === 'true';
+      })
+      .catch(() => false);
+    if (lastPageReached) {
+      console.log('LAST PAGE');
+      break;
+    }
+
     try {
       await Promise.all([
         page.waitForNavigation(),
         page.goto(mainUrl, {
           waitUntil: ['domcontentloaded'],
         }),
-        //page.waitForSelector("div[data-testid^='regular-listings']", { timeout: 3000 }),
       ]);
-
-      const nextLink = await page.evaluateHandle(() => {
-        const nav = document.querySelector('nav[aria-label="pagination"]');
-        if (!nav) return null;
-
-        return Array.from(nav.querySelectorAll('a')).find((el) =>
-          el.textContent?.includes('Next')
-        );
-      });
-      const isLastPage = await (nextLink as any).evaluate(
-        (el: any) => el?.getAttribute('aria-disabled') === 'true'
-      );
-
-      if (isLastPage) {
-        console.log('LAST PAGE');
-        break;
-      }
+      // The next page is now showing; the next iteration must not re-navigate.
+      // (No "is this the last page?" check here: deciding that on arrival used
+      // to break out before the last page of a band was ever scraped.)
+      loadedUrl = mainUrl;
     } catch (e) {
       console.log(
         'Error in scrapeEachPage, wait for regular-listings selector'

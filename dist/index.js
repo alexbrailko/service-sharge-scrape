@@ -17,11 +17,39 @@ const report_1 = require("./report");
 const puppeteer_real_browser_1 = require("puppeteer-real-browser");
 const child_process_1 = require("child_process");
 const util_1 = require("util");
+const fs_1 = __importDefault(require("fs"));
+const path_1 = __importDefault(require("path"));
 const execAsync = (0, util_1.promisify)(child_process_1.exec);
 const isDev = process.env.NODE_ENV === 'development';
 const PROFILE_DIR = process.env.CHROME_PROFILE_DIR || '';
 const BASE_URL = 'https://www.zoopla.co.uk';
 const STARTING_URL = 'https://www.zoopla.co.uk/for-sale/flats/london/?page_size=25&search_source=for-sale&search_source=refine&q=London&results_sort=newest_listings&is_shared_ownership=false&is_retirement_home=false&price_min=50000&price_max=99999&property_sub_type=flats&tenure=freehold&tenure=leasehold&is_auction=false&pn=1';
+// The runOnInit scrape fires on every process start — including the routine
+// PM2 restarts that unattended-upgrades triggers on this box, which is several
+// extra full scrapes a week at an IP Cloudflare already challenges on every
+// request. When set (>0), a start-up run is skipped if the last *completed*
+// run is more recent than this many hours. A failed run records nothing, so it
+// still gets retried on the next start. 0 (default) keeps the old behaviour.
+const BOOT_RESCRAPE_MIN_HOURS = parseInt(process.env.BOOT_RESCRAPE_MIN_HOURS || '0', 10);
+// dist/index.js -> project root, writable by the deploy user.
+const RUN_STATE_FILE = path_1.default.join(__dirname, '..', 'run-state.json');
+const readLastCompletedRunAt = () => {
+    try {
+        const { lastCompletedRunAt } = JSON.parse(fs_1.default.readFileSync(RUN_STATE_FILE, 'utf8'));
+        return typeof lastCompletedRunAt === 'number' ? lastCompletedRunAt : 0;
+    }
+    catch {
+        return 0;
+    }
+};
+const recordRunCompleted = () => {
+    try {
+        fs_1.default.writeFileSync(RUN_STATE_FILE, JSON.stringify({ lastCompletedRunAt: Date.now() }));
+    }
+    catch (e) {
+        console.log('Could not persist run state:', e?.message || e);
+    }
+};
 let retryCount = 0;
 let currentScraperBrowser = null;
 // Prevents runOnInit + the weekly cron + self-restart from stacking two scrapes.
@@ -86,7 +114,18 @@ node_cron_1.default.schedule('0 8 * * 7', async function () {
     }
     isRunning = true;
     const scheduled = !isFirstRun;
+    const bootRun = isFirstRun;
     isFirstRun = false;
+    // Each run gets its own retry budget (see restart()).
+    retryCount = 0;
+    if (bootRun && BOOT_RESCRAPE_MIN_HOURS > 0) {
+        const lastRunAt = readLastCompletedRunAt();
+        const hoursSince = (Date.now() - lastRunAt) / 3600000;
+        if (lastRunAt && hoursSince < BOOT_RESCRAPE_MIN_HOURS) {
+            console.log(`Skipping start-up scrape — last completed run was ${hoursSince.toFixed(1)}h ago (BOOT_RESCRAPE_MIN_HOURS=${BOOT_RESCRAPE_MIN_HOURS})`);
+            return;
+        }
+    }
     try {
         // Clear any Chrome orphaned by a previous crash/restart before we start.
         await killStrayChrome();
@@ -115,6 +154,11 @@ node_cron_1.default.schedule('0 8 * * 7', async function () {
             catch (e) {
                 console.log('Error browser close');
             }
+            // A wedged tab can keep Chrome alive past close(). It then still holds
+            // the profile lock, and Chrome refuses to start on a locked profile —
+            // which is how the relaunch below used to fail with ECONNREFUSED and
+            // the run silently gave up. Make sure the process tree is really gone.
+            await killStrayChrome();
             await (0, helpers_1.delay)(10000);
             // Create a fresh connection and restart from clean state
             await restart(scheduled);
@@ -127,7 +171,10 @@ node_cron_1.default.schedule('0 8 * * 7', async function () {
     runOnInit: true,
 });
 const start = async (browser, page, scheduled = false) => {
-    const prisma = await (0, zoopla_1.connectPrisma)();
+    const prisma = isDev ? null : await (0, zoopla_1.connectPrisma)();
+    if (isDev) {
+        console.log('[dev] running without a database — scraped data will be logged');
+    }
     const savedUrl = (0, zoopla_1.readScrapedData)();
     const url = savedUrl ? savedUrl : STARTING_URL;
     await page.goto(BASE_URL, {
@@ -135,6 +182,7 @@ const start = async (browser, page, scheduled = false) => {
     });
     //await agreeOnTerms(page);
     await (0, zoopla_1.preparePages)(url, prisma, page, browser, connectScraperBrowser);
+    recordRunCompleted();
     try {
         const pages = await browser.pages();
         await Promise.all(pages.map((p) => p.close().catch(() => { })));
@@ -145,10 +193,15 @@ const start = async (browser, page, scheduled = false) => {
         // ignore
     }
     currentScraperBrowser = null;
-    await prisma.$disconnect();
+    if (prisma)
+        await prisma.$disconnect();
     // Scrape finished — email the weekly report. Throttled internally to once/week,
     // so the runOnInit re-scrape on every PM2 restart won't spam. Never let a report
     // failure surface as a scrape failure.
+    if (isDev) {
+        console.log('[dev] skipping weekly report');
+        return;
+    }
     try {
         await (0, report_1.sendWeeklyReport)({ scheduled });
     }
@@ -157,44 +210,58 @@ const start = async (browser, page, scheduled = false) => {
     }
 };
 const restart = async (scheduled = false) => {
-    try {
-        // Consider exponential backoff for repeated retries:
+    // Consider exponential backoff for repeated retries:
+    // retryCount was only ever bumped once per failure before, so a relaunch that
+    // itself failed (locked profile, see killStrayChrome) ended the run silently
+    // at 1/3 retries. Loop until the budget is actually used up.
+    while (retryCount < 3) {
         const delayMs = Math.min(2 ** retryCount * 60000, 300000); // Up to 5 minutes
         console.log(`Retrying after ${delayMs / 1000} seconds...`);
         await new Promise((resolve) => setTimeout(resolve, delayMs)); // Wait before restarting
-        const { browser, page } = await connectScraperBrowser();
-        await start(browser, page, scheduled);
-    }
-    catch (error) {
-        console.error('Error during restart:', error?.message || error);
-    }
-    finally {
         retryCount++; // Increment retry count
-        if (retryCount >= 3) {
-            console.log('Maximum retries reached, restarting PM2 process...');
+        // Never relaunch on top of a Chrome that close() failed to terminate.
+        await killStrayChrome();
+        let browser = null;
+        try {
+            const conn = await connectScraperBrowser();
+            browser = conn.browser;
+            await start(conn.browser, conn.page, scheduled);
+            return;
+        }
+        catch (error) {
+            console.error('Error during restart:', error?.message || error);
+            // A failed attempt leaves its browser (and the profile lock) behind.
             try {
-                await (0, report_1.sendFailureAlert)('Scraper failed after 3 retries; restarting the PM2 process.');
+                await browser?.close();
             }
             catch (e) {
-                // sendFailureAlert already swallows its own errors; ignore.
+                // ignore
             }
-            try {
-                // Run PM2 restart command
-                (0, child_process_1.exec)('pm2 restart scraper', (error, stdout, stderr) => {
-                    if (error) {
-                        console.error('Failed to restart PM2 process:', error);
-                    }
-                    else {
-                        console.log('PM2 restart initiated:', stdout);
-                    }
-                    process.exit(1); // Exit the process to ensure PM2 restarts it
-                });
-            }
-            catch (pmError) {
-                console.error('Failed to execute PM2 restart command:', pmError);
-                process.exit(1);
-            }
+            await killStrayChrome();
         }
+    }
+    console.log('Maximum retries reached, restarting PM2 process...');
+    try {
+        await (0, report_1.sendFailureAlert)('Scraper failed after 3 retries; restarting the PM2 process.');
+    }
+    catch (e) {
+        // sendFailureAlert already swallows its own errors; ignore.
+    }
+    try {
+        // Run PM2 restart command
+        (0, child_process_1.exec)('pm2 restart scraper', (error, stdout, stderr) => {
+            if (error) {
+                console.error('Failed to restart PM2 process:', error);
+            }
+            else {
+                console.log('PM2 restart initiated:', stdout);
+            }
+            process.exit(1); // Exit the process to ensure PM2 restarts it
+        });
+    }
+    catch (pmError) {
+        console.error('Failed to execute PM2 restart command:', pmError);
+        process.exit(1);
     }
 };
 // Periodic diagnostics logging is dev-only (noisy); the browser cleanup below is NOT.

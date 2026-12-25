@@ -28,6 +28,12 @@ module.exports = {
         REBROWSER_PATCHES_RUNTIME_FIX_MODE: 'addBinding',
         REBROWSER_PATCHES_UTILITY_WORLD_NAME: 'sc_ctx',
         REBROWSER_PATCHES_SOURCE_URL: 'main.js',
+        // Don't re-scrape on every process start: unattended-upgrades restarts
+        // PM2 several times a week, and each run is a full crawl of an IP that
+        // Cloudflare already challenges on every request. 144h = a start-up run
+        // only happens if the last completed run is >6 days old (or failed).
+        // NOTE: needs `pm2 restart ecosystem.config.js --update-env` to apply.
+        BOOT_RESCRAPE_MIN_HOURS: '144',
       },
     },
   ],
