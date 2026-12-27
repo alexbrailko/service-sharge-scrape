@@ -44,6 +44,9 @@ const BOOT_RESCRAPE_MIN_HOURS = parseInt(
 );
 // dist/index.js -> project root, writable by the deploy user.
 const RUN_STATE_FILE = path.join(__dirname, '..', 'run-state.json');
+// src/zoopla.ts keeps the in-flight sweep position here (cwd-relative), and
+// start() resumes from it. A non-empty url means a sweep never finished.
+const SCRAPE_STATE_FILE = path.join(__dirname, '..', 'src', 'scrapeData.json');
 
 const readLastCompletedRunAt = (): number => {
   try {
@@ -64,6 +67,15 @@ const recordRunCompleted = (): void => {
     );
   } catch (e) {
     console.log('Could not persist run state:', (e as Error)?.message || e);
+  }
+};
+
+const readPendingResumeUrl = (): string => {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(SCRAPE_STATE_FILE, 'utf8'));
+    return typeof parsed?.url === 'string' ? parsed.url : '';
+  } catch {
+    return '';
   }
 };
 
@@ -141,13 +153,23 @@ cron.schedule(
     if (bootRun && BOOT_RESCRAPE_MIN_HOURS > 0) {
       const lastRunAt = readLastCompletedRunAt();
       const hoursSince = (Date.now() - lastRunAt) / 3600000;
-      if (lastRunAt && hoursSince < BOOT_RESCRAPE_MIN_HOURS) {
+      // A recent completion only means "nothing to do" when no sweep is left
+      // unfinished: after a give-up, scrapeData.json still holds the resume
+      // position and the next start must pick the sweep back up, however
+      // recently some earlier run happened to complete.
+      const pendingResume = readPendingResumeUrl();
+      if (lastRunAt && hoursSince < BOOT_RESCRAPE_MIN_HOURS && !pendingResume) {
         console.log(
           `Skipping start-up scrape — last completed run was ${hoursSince.toFixed(
             1
           )}h ago (BOOT_RESCRAPE_MIN_HOURS=${BOOT_RESCRAPE_MIN_HOURS})`
         );
         return;
+      }
+      if (pendingResume) {
+        console.log(
+          'Start-up scrape: resuming unfinished sweep from saved position'
+        );
       }
     }
 
@@ -168,7 +190,12 @@ cron.schedule(
 
         const msg = (e as Error)?.message || String(e);
         if (msg.includes(BLOCK_ABORT_MESSAGE)) {
-          await sendFailureAlert(msg);
+          // No email here: the restart chain below will retry, and a give-up
+          // alerts on its own. Alerting per abort meant a run that eventually
+          // succeeded had already mailed "scrape failed".
+          console.log(
+            'Run aborted by consecutive Cloudflare challenges — retries will follow'
+          );
         }
 
         try {
@@ -281,7 +308,8 @@ const restart = async (scheduled = false) => {
   console.log('Maximum retries reached, restarting PM2 process...');
   try {
     await sendFailureAlert(
-      'Scraper failed after 3 retries; restarting the PM2 process.'
+      'Scraper failed after 3 retries; restarting the PM2 process. ' +
+        'If a sweep was unfinished, the restart resumes it and you get the report email when it completes.'
     );
   } catch (e) {
     // sendFailureAlert already swallows its own errors; ignore.

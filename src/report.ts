@@ -3,12 +3,15 @@ import path from 'path';
 import { connectPrisma, getRunStats, RunStats } from './zoopla';
 import { sendMail } from './mailer';
 
-// Weekly scrape report. Triggered at the end of every scrape run (see index.ts),
-// but throttled so the runOnInit re-scrape on each PM2 restart can't email
-// repeatedly — at most one report per ~week.
+// Scrape report, triggered at the end of every completed run (see index.ts).
+// Every completion emails: the boot gate (BOOT_RESCRAPE_MIN_HOURS, index.ts)
+// already stops PM2 restarts from triggering scrapes, so a completed
+// unscheduled run is a real catch-up sweep worth telling the user about. The
+// unscheduled throttle below is only a floor against pathological
+// double-sends within the same hour; scheduled runs keep a 12h one.
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
-const UNSCHEDULED_THROTTLE_MS = 6 * 24 * 60 * 60 * 1000;
+const UNSCHEDULED_THROTTLE_MS = 60 * 60 * 1000;
 const SCHEDULED_THROTTLE_MS = 12 * 60 * 60 * 1000;
 
 const RESOURCE_LOG = process.env.RESOURCE_LOG_PATH || '/home/deploy/resource.log';
